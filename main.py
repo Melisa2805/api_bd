@@ -22,6 +22,7 @@ from os import getenv
 from typing import Any, Literal
 
 from bson import ObjectId
+from bson.int64 import Int64
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -69,6 +70,7 @@ Estado = Literal[
 ]
 ResultadoRevision = Literal["conforme", "inconforme"]
 OrdenReportes = Literal["fecha", "habitacion"]
+MAX_INT32 = 2_147_483_647
 MAX_INT64 = 9_223_372_036_854_775_807
 
 ESTADOS = [
@@ -108,10 +110,17 @@ def inicio_utc(valor: date) -> datetime:
     return datetime.combine(valor, time.min, tzinfo=timezone.utc)
 
 
+def como_int64(valor: int) -> Int64:
+    """Fuerza el tipo BSON long exigido por el validador de MongoDB."""
+    return Int64(valor)
+
+
 def serializar(valor: Any) -> Any:
     """Convierte tipos BSON a valores JSON que APEX puede consumir."""
     if isinstance(valor, ObjectId):
         return str(valor)
+    if isinstance(valor, Int64):
+        return int(valor)
     if isinstance(valor, datetime):
         if valor.tzinfo is None:
             valor = valor.replace(tzinfo=timezone.utc)
@@ -287,11 +296,11 @@ class ModeloAPI(BaseModel):
 
 class CrearReporte(ModeloAPI):
     # Datos obtenidos por APEX desde Oracle.
-    idServicio: int = Field(gt=0)
-    idSede: int = Field(gt=0)
+    idServicio: int = Field(gt=0, le=MAX_INT32)
+    idSede: int = Field(gt=0, le=MAX_INT32)
     nombreSede: str = Field(min_length=1, max_length=150)
     ciudad: str = Field(min_length=1, max_length=100)
-    numeroHabitacion: int = Field(gt=0)
+    numeroHabitacion: int = Field(gt=0, le=MAX_INT32)
     identificacionPersonal: int = Field(gt=0, le=MAX_INT64)
     nombrePersonal: str = Field(min_length=1, max_length=150)
 
@@ -425,6 +434,12 @@ def crear_reporte(datos: CrearReporte) -> dict[str, Any]:
             "servicioCorrespondeHabitacion",
         }
     )
+
+    # El validador de MongoDB exige BSON long, no int32.
+    documento["identificacionPersonal"] = como_int64(
+        datos.identificacionPersonal
+    )
+
     documento.update(
         {
             "fechaCreacion": ahora,
@@ -469,7 +484,7 @@ def editar_reporte(id_servicio: int, datos: EditarReporte) -> dict[str, Any]:
     actualizado = reportes.find_one_and_update(
         {
             "idServicio": id_servicio,
-            "identificacionPersonal": datos.identificacionPersonal,
+            "identificacionPersonal": como_int64(datos.identificacionPersonal),
         },
         {
             "$set": {
@@ -508,7 +523,7 @@ def eliminar_reporte_personal(
     resultado = reportes.delete_one(
         {
             "idServicio": id_servicio,
-            "identificacionPersonal": identificacionPersonal,
+            "identificacionPersonal": como_int64(identificacionPersonal),
         }
     )
     if resultado.deleted_count == 1:
@@ -558,7 +573,9 @@ def marcar_reporte_critico(
                 "critico": True,
                 "valorCritico": 100,
                 "marcaCritica": {
-                    "identificacionAdministrador": datos.identificacionAdministrador,
+                    "identificacionAdministrador": como_int64(
+                        datos.identificacionAdministrador
+                    ),
                     "fechaMarcacion": ahora,
                 },
             }
@@ -590,7 +607,7 @@ def reportes_propios(
     page: int = Query(1, ge=1),
     size: int = Query(20, ge=1, le=100),
 ) -> dict[str, Any]:
-    filtro = {"identificacionPersonal": identificacion_personal}
+    filtro = {"identificacionPersonal": como_int64(identificacion_personal)}
     ordenamiento = (
         [("fechaCreacion", DESCENDING), ("idServicio", DESCENDING)]
         if orden == "fecha"
@@ -624,7 +641,9 @@ def guardar_observacion(
     ahora = ahora_utc()
 
     observacion: dict[str, Any] = {
-        "identificacionAdministrador": datos.identificacionAdministrador,
+        "identificacionAdministrador": como_int64(
+            datos.identificacionAdministrador
+        ),
         "comentario": datos.comentario,
         "fechaCreacion": anterior.get("fechaCreacion", ahora) if anterior else ahora,
     }
@@ -637,6 +656,8 @@ def guardar_observacion(
         projection={"_id": 0},
         return_document=ReturnDocument.AFTER,
     )
+    if not actualizado:
+        raise HTTPException(status_code=404, detail="Reporte no encontrado")
     return formatear_reporte(actualizado)
 
 
@@ -677,7 +698,9 @@ def guardar_revision(
 
     revision: dict[str, Any] = {
         "resultado": datos.resultado,
-        "identificacionAdministrador": datos.identificacionAdministrador,
+        "identificacionAdministrador": como_int64(
+            datos.identificacionAdministrador
+        ),
         "fechaRevision": ahora_utc(),
     }
     if datos.observacion:
